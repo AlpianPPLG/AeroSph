@@ -1,0 +1,32 @@
+{
+  "physics": {
+    "particle_count": 102400,
+    "particle_mass": 0.02,
+    "smoothing_radius": 0.1,
+    "rest_density": 1000.0,
+    "viscosity": 0.05,
+    "gas_stiffness": 1.0,
+    "gravity": [
+      0.0,
+      -9.81,
+      0.0
+    ],
+    "container_min": [
+      -5.0,
+      -5.0,
+      -5.0
+    ],
+    "container_max": [
+      5.0,
+      5.0,
+      5.0
+    ],
+    "boundary_damping": 0.5,
+    "time_step": 0.004
+  },
+  "metadata": {
+    "generator": "SceneConfigGenerator",
+    "version": "2.0",
+    "date": "2026-05-26"
+  }
+}

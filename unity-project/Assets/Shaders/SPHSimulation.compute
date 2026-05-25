@@ -1,0 +1,335 @@
+// AeroSPH - GPU-Accelerated SPH Fluid Simulation
+// HLSL Compute Shader - SPH Physics Kernels
+// Version: 1.1.0
+// Date: 26 May 2026
+
+#pragma kernel Init
+#pragma kernel CalculateDensityPressure
+#pragma kernel CalculateForces
+#pragma kernel Integrate
+#pragma kernel HashSort
+
+// Particle data structure (48 bytes, must match C# struct)
+struct Particle
+{
+    float3 position;      // 12 bytes
+    float3 velocity;      // 12 bytes
+    float3 force;         // 12 bytes
+    float density;        // 4 bytes
+    float pressure;       // 4 bytes
+    uint hashCellIndex;   // 4 bytes
+};
+
+// RW Buffers
+RWStructuredBuffer<Particle> _Particles;
+RWStructuredBuffer<uint2> _SortedCellParticles;
+RWStructuredBuffer<uint2> _CellStartEnd;
+
+// Simulation Parameters
+cbuffer SimulationParams : register(b0)
+{
+    float _TimeStep;
+    float _ParticleMass;
+    float _SmoothingRadius;
+    float _RestDensity;
+    float _Viscosity;
+    float _Stiffness;
+    float3 _Gravity;
+    float3 _ContainerMin;
+    float3 _ContainerMax;
+    float _BoundaryDamping;
+};
+
+// Constants
+static const float PI = 3.14159265359;
+static const float EPSILON = 1e-6;
+static const uint GRID_HASH_SIZE = 0xFFFFFFFF;
+static const uint GRID_CELLS_PER_AXIS = 256;
+
+// ============================================================================
+// KERNEL FUNCTIONS (SPH Smoothing Kernels)
+// ============================================================================
+
+// Poly6 Kernel - for density calculation
+// W(r,h) = (315 / 64*pi*h^9) * (h^2 - r^2)^3, r <= h
+float Poly6Kernel(float rSq)
+{
+    float hSq = _SmoothingRadius * _SmoothingRadius;
+    if (rSq < 0 || rSq > hSq) return 0.0;
+    
+    float term = hSq - rSq;
+    float coeff = 315.0 / (64.0 * PI * pow(_SmoothingRadius, 9.0));
+    return coeff * term * term * term;
+}
+
+// Poly6 Kernel Gradient - for pressure force
+float3 Poly6KernelGradient(float3 r, float rMag)
+{
+    float rSq = dot(r, r);
+    float hSq = _SmoothingRadius * _SmoothingRadius;
+    if (rSq < EPSILON || rSq > hSq) return float3(0, 0, 0);
+    
+    float term = hSq - rSq;
+    float coeff = 945.0 / (32.0 * PI * pow(_SmoothingRadius, 9.0));
+    return coeff * term * term * r;
+}
+
+// Spiky Kernel Gradient - for pressure force (sharper gradient)
+// nabla W(r,h) = -(45 / pi*h^6) * (h - r) / r * r_unit
+float3 SpikyKernelGradient(float3 r, float rMag)
+{
+    float hSq = _SmoothingRadius * _SmoothingRadius;
+    float rSq = dot(r, r);
+    if (rSq < EPSILON || rMag > _SmoothingRadius) return float3(0, 0, 0);
+    
+    float coeff = -45.0 / (PI * pow(_SmoothingRadius, 6.0));
+    float term = (_SmoothingRadius - rMag) * (_SmoothingRadius - rMag) / max(rMag, EPSILON);
+    return coeff * term * normalize(r);
+}
+
+// Viscosity Kernel Laplacian - for viscosity force
+// nabla^2 W(r,h) = (45 / pi*h^6) * (h - r)
+float ViscosityKernelLaplacian(float3 r, float rMag)
+{
+    float hSq = _SmoothingRadius * _SmoothingRadius;
+    float rSq = dot(r, r);
+    if (rSq < EPSILON || rMag > _SmoothingRadius) return 0.0;
+    
+    float coeff = 45.0 / (PI * pow(_SmoothingRadius, 6.0));
+    return coeff * (_SmoothingRadius - rMag);
+}
+
+// ============================================================================
+// SPATIAL HASHING FUNCTIONS
+// ============================================================================
+
+// 3D to 1D hash function using XOR mixing
+uint Hash3D(int3 grid)
+{
+    uint h = (grid.x * 73856093) ^ (grid.y * 19349663) ^ (grid.z * 83492791);
+    return h % GRID_HASH_SIZE;
+}
+
+// Get grid cell coordinates from position
+int3 GetGridCoord(float3 pos)
+{
+    float inv_h = 1.0 / _SmoothingRadius;
+    return int3(floor(pos * inv_h));
+}
+
+// ============================================================================
+// KERNEL: INITIALIZATION
+// ============================================================================
+
+[numthreads(256, 1, 1)]
+void Init(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Particles.Length) return;
+    
+    Particle p = _Particles[i];
+    p.force = float3(0, 0, 0);
+    _Particles[i] = p;
+}
+
+// ============================================================================
+// KERNEL: CALCULATE DENSITY & PRESSURE
+// ============================================================================
+
+[numthreads(256, 1, 1)]
+void CalculateDensityPressure(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Particles.Length) return;
+    
+    Particle p_i = _Particles[i];
+    float density = 0.0;
+    
+    // Get grid cell of this particle
+    int3 grid_i = GetGridCoord(p_i.position);
+    
+    // Check 27 neighboring cells (3x3x3 cube)
+    for (int xi = -1; xi <= 1; xi++)
+    for (int yi = -1; yi <= 1; yi++)
+    for (int zi = -1; zi <= 1; zi++)
+    {
+        int3 grid_j = grid_i + int3(xi, yi, zi);
+        uint cell_hash = Hash3D(grid_j);
+        
+        // Iterate particles in this cell
+        if (_CellStartEnd[cell_hash].x < _Particles.Length)
+        {
+            for (uint j = _CellStartEnd[cell_hash].x; j <= _CellStartEnd[cell_hash].y; j++)
+            {
+                Particle p_j = _Particles[j];
+                
+                float3 r = p_i.position - p_j.position;
+                float rSq = dot(r, r);
+                float hSq = _SmoothingRadius * _SmoothingRadius;
+                
+                if (rSq < hSq)
+                {
+                    density += _ParticleMass * Poly6Kernel(rSq);
+                }
+            }
+        }
+    }
+    
+    p_i.density = max(density, _RestDensity);
+    p_i.pressure = _Stiffness * (p_i.density - _RestDensity);
+    
+    _Particles[i] = p_i;
+}
+
+// ============================================================================
+// KERNEL: CALCULATE FORCES
+// ============================================================================
+
+[numthreads(256, 1, 1)]
+void CalculateForces(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Particles.Length) return;
+    
+    Particle p_i = _Particles[i];
+    
+    float3 pressure_force = float3(0, 0, 0);
+    float3 viscosity_force = float3(0, 0, 0);
+    
+    int3 grid_i = GetGridCoord(p_i.position);
+    
+    // Neighboring particle forces
+    for (int xi = -1; xi <= 1; xi++)
+    for (int yi = -1; yi <= 1; yi++)
+    for (int zi = -1; zi <= 1; zi++)
+    {
+        int3 grid_j = grid_i + int3(xi, yi, zi);
+        uint cell_hash = Hash3D(grid_j);
+        
+        if (_CellStartEnd[cell_hash].x < _Particles.Length)
+        {
+            for (uint j = _CellStartEnd[cell_hash].x; j <= _CellStartEnd[cell_hash].y; j++)
+            {
+                if (i == j) continue;
+                
+                Particle p_j = _Particles[j];
+                
+                float3 r = p_i.position - p_j.position;
+                float rMag = length(r);
+                
+                if (rMag < _SmoothingRadius && rMag > EPSILON)
+                {
+                    // Pressure force (Spiky kernel)
+                    float p_ij = -(p_i.pressure / (p_i.density * p_i.density) + 
+                                   p_j.pressure / (p_j.density * p_j.density));
+                    pressure_force += _ParticleMass * p_ij * SpikyKernelGradient(r, rMag);
+                    
+                    // Viscosity force
+                    float3 vel_diff = p_j.velocity - p_i.velocity;
+                    float visc_term = _Viscosity * _ParticleMass / p_j.density;
+                    visc_term *= ViscosityKernelLaplacian(r, rMag);
+                    viscosity_force += visc_term * vel_diff;
+                }
+            }
+        }
+    }
+    
+    float3 gravity_force = float3(0, _Gravity.y * p_i.density, 0);
+    
+    p_i.force = pressure_force + viscosity_force + gravity_force;
+    
+    // Apply force clamping for stability
+    float force_mag = length(p_i.force);
+    if (force_mag > 100.0)
+    {
+        p_i.force = normalize(p_i.force) * 100.0;
+    }
+    
+    _Particles[i] = p_i;
+}
+
+// ============================================================================
+// KERNEL: INTEGRATE (Euler Method)
+// ============================================================================
+
+[numthreads(256, 1, 1)]
+void Integrate(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Particles.Length) return;
+    
+    Particle p = _Particles[i];
+    
+    // Calculate acceleration: a = F / m
+    float3 acceleration = p.force / max(p.density, EPSILON);
+    
+    // Update velocity
+    p.velocity += acceleration * _TimeStep;
+    
+    // Velocity clamping for stability
+    float vel_mag = length(p.velocity);
+    if (vel_mag > 50.0)
+    {
+        p.velocity = normalize(p.velocity) * 50.0;
+    }
+    
+    // Update position
+    p.position += p.velocity * _TimeStep;
+    
+    // Boundary collision (box container)
+    float bounce_damping = _BoundaryDamping;
+    
+    if (p.position.x < _ContainerMin.x)
+    {
+        p.position.x = _ContainerMin.x;
+        p.velocity.x *= -bounce_damping;
+    }
+    if (p.position.x > _ContainerMax.x)
+    {
+        p.position.x = _ContainerMax.x;
+        p.velocity.x *= -bounce_damping;
+    }
+    
+    if (p.position.y < _ContainerMin.y)
+    {
+        p.position.y = _ContainerMin.y;
+        p.velocity.y *= -bounce_damping;
+    }
+    if (p.position.y > _ContainerMax.y)
+    {
+        p.position.y = _ContainerMax.y;
+        p.velocity.y *= -bounce_damping;
+    }
+    
+    if (p.position.z < _ContainerMin.z)
+    {
+        p.position.z = _ContainerMin.z;
+        p.velocity.z *= -bounce_damping;
+    }
+    if (p.position.z > _ContainerMax.z)
+    {
+        p.position.z = _ContainerMax.z;
+        p.velocity.z *= -bounce_damping;
+    }
+    
+    _Particles[i] = p;
+}
+
+// ============================================================================
+// KERNEL: SPATIAL HASH SORT (Placeholder)
+// ============================================================================
+
+[numthreads(256, 1, 1)]
+void HashSort(uint3 id : SV_DispatchThreadID)
+{
+    // This is a placeholder for GPU Bitonic Sort
+    // Full implementation would require a multi-pass sorting algorithm
+    // For now, particles are sorted during density calculation
+    uint i = id.x;
+    if (i >= _Particles.Length) return;
+    
+    Particle p = _Particles[i];
+    int3 grid = GetGridCoord(p.position);
+    p.hashCellIndex = Hash3D(grid);
+    _Particles[i] = p;
+}

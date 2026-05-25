@@ -1,0 +1,12 @@
+{
+  "unity_path": "C:\\Program Files\\Unity\\Hub\\Editor\\2022.3.15f1\\Editor\\Unity.exe",
+  "project_path": "D:\\Development\\AeroSPH\\unity-project",
+  "pdflatex_path": "C:\\Users\\USER\\AppData\\Local\\Programs\\MiKTeX\\miktex\\bin\\x64\\pdflatex.exe",
+  "default_simulation": {
+    "particle_count": 102400,
+    "time_step": 0.004,
+    "rest_density": 1000.0,
+    "viscosity": 0.05,
+    "gravity": [0.0, -9.81, 0.0]
+  }
+}
